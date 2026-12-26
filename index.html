@@ -6,6 +6,8 @@
 <meta name="theme-color" content="#2f7d5b">
 <link rel="icon" href="icon-192.png">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="predict.js"></script>
+<script src="cart-integration.js"></script>
 <style>
 :root{--bg:#faf8f4;--card:#fff;--tx:#222;--mut:#777;--ac:#2f7d5b;--bd:#e5e0d6;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#171a18;--card:#222623;--tx:#eee;--mut:#9aa;--ac:#58b88c;--bd:#333a36;color-scheme:dark}}
@@ -39,7 +41,7 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--ac)}
 <div id="main"><p class="mut">Laden…</p></div>
 <script>
 const $=id=>document.getElementById(id);
-const S={lists:[],items:[],hist:[],dishes:[],plan:[],events:[],agDays:14,cur:null,me:null,db:null,sample:null,view:'agenda',wk:0,form:null,open:null,pendingDay:null};
+const S={lists:[],items:[],hist:[],dishes:[],plan:[],events:[],products:[],sessions:[],purchases:[],mappings:[],feedback:[],wb:{v:'home'},prep:null,done:null,agDays:14,cur:null,me:null,db:null,sample:null,view:'agenda',wk:0,form:null,open:null,pendingDay:null};
 const norm=s=>s.trim().toLowerCase().replace(/[^\p{L}\p{N} ]/gu,'').replace(/\s+/g,'-')||'x';
 const ymd=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 let tt;function toast(m){$('toast').textContent=m;clearTimeout(tt);tt=setTimeout(()=>$('toast').textContent='',12000)}
@@ -54,7 +56,7 @@ const del=p=>S.db.doc(p).delete().catch(fail);
 
 async function addItem(list,text){
   text=text.trim();if(!text)return;
-  save('items/'+uid(),{list:list.id,text,done:false,assignee:'',note:'',at:Date.now()});
+  const extra=list.type==='groceries'?{productId:ensureProduct(text,''),quantity:1,unit:'',status:'ToBuy',source:'Manual'}:{};save('items/'+uid(),{list:list.id,text,done:false,assignee:'',note:'',at:Date.now(),...extra});
   if(list.type==='groceries'){
     const id=norm(text),old=S.hist.find(x=>x.id===id);
     const dates=((old&&old.dates)||[]).concat(Date.now()).slice(-12);
@@ -182,9 +184,9 @@ function renderWeek(){
 }
 function render(){
   const nav=$('nav');nav.replaceChildren();
-  [['agenda','📅 Agenda'],['lists','📋 Lijsten'],['dishes','📖 Gerechten'],['week','🗓️ Week']].forEach(([v,t])=>nav.append(h('button',{class:S.view===v?'on':'',textContent:t,on:{click:()=>{S.view=v;S.form=null;render()}}})));
+  [['agenda','📅 Agenda'],['wekelijks','🧺 Weekboodschappen'],['lists','📋 Lijsten'],['dishes','📖 Gerechten'],['week','🗓️ Week']].forEach(([v,t])=>nav.append(h('button',{class:S.view===v?'on':'',textContent:t,on:{click:()=>{S.view=v;S.form=null;render()}}})));
   $('tabs').style.display=S.view==='lists'?'flex':'none';
-  if(S.view==='agenda')renderAgenda();else if(S.view==='lists')renderLists();else if(S.view==='dishes')renderDishes();else renderWeek();
+  if(S.view==='agenda')renderAgenda();else if(S.view==='lists')renderLists();else if(S.view==='dishes')renderDishes();else if(S.view==='wekelijks')renderWb();else renderWeek();
 }
 
 const REC={none:'Eenmalig',daily:'Elke dag',weekly:'Elke week',monthly:'Elke maand',yearly:'Elk jaar'};
@@ -273,6 +275,144 @@ async function runCmd(text){
   a.replaceChildren(h('span',{textContent:msg}),h('button',{class:'x',textContent:'✕',on:{click:()=>a.style.display='none'}}));
   if(arguments[1]){try{const u=new SpeechSynthesisUtterance(msg);u.lang='nl-BE';speechSynthesis.speak(u)}catch(e){}}
 }
+/* ===== Wekelijkse boodschappen ===== */
+const nf=n=>String(Math.round(n*10)/10).replace('.',',');
+const nlDate=s=>new Date(s+'T12:00:00Z').toLocaleDateString('nl-BE',{day:'numeric',month:'long',timeZone:'UTC'});
+const CONF={high:'Hoge betrouwbaarheid',medium:'Gemiddelde betrouwbaarheid',low:'Lage betrouwbaarheid (weinig gegevens)'};
+const OUT={Purchased:'Gekocht',PartiallyPurchased:'Gedeeltelijk gekocht',NotPurchased:'Niet gekocht',Unavailable:'Niet beschikbaar',Postponed:'Uitgesteld',Cancelled:'Geannuleerd'};
+const PTYPE={Normal:'Normale aankoop',ExtraStock:'Extra voorraad',OneTime:'Eenmalig'};
+const RETAILER='Colruyt';
+const bt=(t,f,pri)=>h('button',{class:pri?'pri':'',textContent:t,on:{click:f}});
+const backBtn=()=>bt('‹ Terug',()=>{S.wb.v='home';render()});
+const sty=e=>{e.style.cssText+=';padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:inherit;font:inherit;box-sizing:border-box';return e};
+const num=(v,f)=>sty(h('input',{type:'number',min:0,step:'any',value:v,style:'width:80px',on:{change:e=>f(parseFloat(e.target.value))}}));
+const sel=(opts,v,f)=>{const s=sty(h('select',{on:{change:e=>f(e.target.value)}}));Object.entries(opts).forEach(([k,t])=>s.append(h('option',{value:k,textContent:t})));s.value=v;return s};
+const mapOf=pid=>S.mappings.find(m=>m.productId===pid&&m.retailer===CartIntegration.RETAILER);
+const pPurch=pid=>S.purchases.filter(p=>p.productId===pid);
+function ensureProduct(name,unit){const id=norm(name);if(!S.products.find(p=>p.id===id)){const d={name:name.trim(),category:'',defaultUnit:unit||'',defaultQty:1,autoSuggest:true,createdAt:Date.now(),updatedAt:Date.now()};save('products/'+id,d);S.products.push({id,...d})}return id}
+function why(a){const wk=Math.max(0,Math.round((Date.parse(ymd(new Date()))-Date.parse(a.lastDate))/6048e5));
+  return 'Je koopt gemiddeld '+nf(a.avgQty)+' per '+nf(a.cycleWeeks)+' weken. Je laatste aankoop was '+(wk?'ongeveer '+wk+' weken':'recent')+' geleden.'}
+function mapBadge(l){const mp=mapOf(l.pid);if(!mp)return h('div',{class:'mut',textContent:'Geen Collect & Go-koppeling'});
+  let t=mp.status==='Linked'?'🔗 Gekoppeld':'⚠️ '+({VerificationRequired:'Te verifiëren',Unavailable:'Niet beschikbaar',Unlinked:'Niet gekoppeld'}[mp.status]||mp.status);
+  if(mp.status==='Linked'){try{t+=' · te bestellen: '+CartIntegration.orderableQuantity(l.qty,l.unit,mp)}catch(e){t+=' · '+e.message}}
+  return h('div',{class:'mut',textContent:t})}
+
+function renderWb(){const m=$('main');m.replaceChildren();const W=S.wb;
+  if(W.v==='prep')return wbPrep(m);if(W.v==='done')return wbDone(m);if(W.v==='hist')return wbHist(m);if(W.v==='prod')return wbProd(m);
+  const ses=S.sessions.find(s=>s.status==='Prepared');
+  m.append(h('div',{class:'card'},h('b',{textContent:'Wekelijkse boodschappen'}),
+    h('div',{class:'mut',textContent:ses?'Voorbereid: '+ses.lines.length+' producten voor '+nlDate(ses.plannedDate):'Nog geen voorbereide ronde.'}),
+    h('div',{class:'chips'},bt('📝 Voorbereiden',()=>{initPrep();W.v='prep';render()},true),
+      bt('✅ Vervolledigen',()=>{if(!ses){toast('Bereid eerst een ronde voor.');return}initDone(ses,'complete');W.v='done';render()}),
+      bt('📦 Producten',()=>{W.pid=null;W.v='prod';render()}),bt('🕘 Rondes',()=>{W.v='hist';render()}))));
+}
+
+/* --- Voorbereiden --- */
+function initPrep(){
+  const gl=new Set(S.lists.filter(l=>l.type==='groceries').map(l=>l.id)),ex=S.sessions.find(s=>s.status==='Prepared'||s.status==='Draft'),lines=new Map();
+  S.items.filter(i=>gl.has(i.list)&&!i.done).forEach(i=>{const pid=i.productId||norm(i.text),l=lines.get(pid);
+    if(l){l.qty+=i.quantity||1;l.dup.push(i.id)}else lines.set(pid,{pid,name:i.text,qty:i.quantity||1,unit:i.unit||'',source:i.source||'Manual',itemIds:[i.id],dup:[]})});
+  S.prep={id:ex?ex.id:uid(),createdAt:ex?ex.createdAt:Date.now(),date:ex?ex.plannedDate:ymd(new Date()),lines:[...lines.values()],skipped:new Set(),removed:[]};
+}
+function lineRow(l,full){
+  const r=h('div',{class:'row'},h('div',{class:'t'},l.name,l.source==='AutomaticSuggestion'?h('span',{class:'mut',textContent:' 💡'}):'',full?mapBadge(l):''),
+    num(l.qty,v=>{l.qty=v>0?v:0;render()}),h('span',{class:'mut',textContent:l.unit||''}));
+  if(full)r.append(h('button',{class:'x',textContent:'✕',on:{click:()=>{const P=S.prep;P.lines=P.lines.filter(x=>x!==l);(l.itemIds||[]).concat(l.dup||[]).forEach(i=>P.removed.push(i));render()}}}));
+  return r}
+function reject(x,reason){save('feedback/'+uid(),{productId:x.productId,reason,date:ymd(new Date()),sessionId:S.prep.id,at:Date.now()});
+  if(reason==='NoLongerNeeded')upd('products/'+x.productId,{autoSuggest:false});S.prep.skipped.add(x.productId);render()}
+function sugRow(x){const P=S.prep,a=x.analysis;let qty=x.qty;
+  const det=h('div',{class:'mut',style:'display:none',textContent:'Laatste aankoop: '+nlDate(a.lastDate)+' · verbruik: '+nf(a.rateWeek)+' per week · gebruikelijk: '+nf(a.avgQty)+' · verwacht nodig: '+nlDate(x.expectedNext)});
+  const rs=h('div',{class:'chips',style:'display:none'},...[['EnoughStock','Nog voldoende voorraad'],['NoLongerNeeded','Niet meer nodig'],['SkipOnce','Deze keer overslaan']].map(([k,t])=>bt(t,()=>reject(x,k))));
+  return h('div',{class:'row',style:'display:block'},h('b',{textContent:x.name}),
+    h('div',{class:'mut',textContent:'Voorgesteld: '+nf(x.qty)+' '+x.unit+' · '+CONF[a.confidence]}),h('div',{class:'mut',textContent:why(a)}),det,
+    h('div',{class:'chips'},num(qty,v=>{qty=v}),bt('Toevoegen',()=>{if(!(qty>0))return;P.lines.push({pid:x.productId,name:x.name,qty,unit:x.unit,source:'AutomaticSuggestion',itemIds:[],dup:[]});render()},true),
+      bt('Overslaan',()=>{rs.style.display='flex'}),bt('ℹ️',()=>{det.style.display=det.style.display==='none'?'block':'none'})),rs)}
+function wbPrep(m){const P=S.prep;m.append(backBtn());
+  m.append(h('div',{class:'card',style:'margin-top:10px'},'Geplande datum ',sty(h('input',{type:'date',value:P.date,on:{change:e=>{P.date=e.target.value;render()}}}))));
+  const A=P.lines.filter(l=>l.itemIds.length),ca=h('div',{class:'card'},h('b',{textContent:'A. Reeds op de boodschappenlijst'}));
+  if(!A.length)ca.append(h('div',{class:'mut',textContent:'Niets op de lijst.'}));A.forEach(l=>ca.append(lineRow(l,false)));m.append(ca);
+  const sg=Predict.suggest({products:S.products,purchases:S.purchases,listed:new Set(P.lines.map(l=>l.pid)),feedback:S.feedback,plannedDate:P.date},{}).filter(x=>!P.skipped.has(x.productId));
+  const cb=h('div',{class:'card'},h('b',{textContent:'B. Automatische suggesties'}));
+  if(!sg.length)cb.append(h('div',{class:'mut',textContent:'Geen suggesties. Registreer aankopen onder Producten om voorspellingen te krijgen.'}));
+  sg.forEach(x=>cb.append(sugRow(x)));m.append(cb);
+  const cc=h('div',{class:'card'},h('b',{textContent:'C. Definitieve lijst ('+P.lines.length+')'}));P.lines.forEach(l=>cc.append(lineRow(l,true)));
+  const nm=sty(h('input',{placeholder:'Product toevoegen',style:'flex:1;min-width:0'})),nq=num(1,()=>{});
+  cc.append(h('div',{class:'add'},nm,nq,bt('+',()=>{const n=nm.value.trim();if(!n)return;const pid=norm(n),q=parseFloat(nq.value)||1,ex=P.lines.find(l=>l.pid===pid);
+    if(ex)ex.qty+=q;else P.lines.push({pid,name:n,qty:q,unit:'',source:'Manual',itemIds:[],dup:[]});render()},true)));
+  cc.append(h('div',{class:'mut',style:'margin-top:8px',textContent:'Collect & Go: '+CartIntegration.syncStatus(P.lines,S.mappings)+' (automatisch verzenden volgt later)'}));
+  cc.append(h('div',{class:'chips',style:'margin-top:10px'},bt('Voorbereiding afronden',finishPrep,true)));m.append(cc)}
+async function finishPrep(){
+  const P=S.prep,gl=S.lists.find(l=>l.type==='groceries');
+  if(!gl){toast('Maak eerst een boodschappenlijst aan.');return}if(!P.lines.length){toast('De lijst is leeg.');return}
+  const lines=[];
+  for(const l of P.lines){const pid=ensureProduct(l.name,l.unit),patch={productId:pid,quantity:l.qty,unit:l.unit||'',status:'ToBuy',source:l.source,sessionId:P.id};let itemId=l.itemIds[0];
+    if(itemId)await upd('items/'+itemId,patch).catch(fail);else{itemId=uid();await save('items/'+itemId,{list:gl.id,text:l.name,done:false,assignee:'',note:'',at:Date.now(),...patch})}
+    l.dup.forEach(d=>del('items/'+d));lines.push({pid,name:l.name,qty:l.qty,unit:l.unit||'',source:l.source,itemId,status:'ToBuy'})}
+  P.removed.forEach(i=>del('items/'+i));
+  await save('sessions/'+P.id,{plannedDate:P.date,status:'Prepared',lines,createdAt:P.createdAt,updatedAt:Date.now(),completedAt:null,syncStatus:'NotReady'});
+  toast('Boodschappen voorbereid.');S.wb.v='home';render()}
+
+/* --- Vervolledigen en corrigeren --- */
+function initDone(s,mode){S.done={sid:s.id,mode,date:s.purchaseDate||ymd(new Date()),busy:false,open:null,
+  lines:s.lines.map(l=>({...l,status:l.status==='ToBuy'?'Purchased':l.status,actual:l.actual!==undefined?l.actual:l.qty,type:l.type||'Normal'}))}}
+function wbDone(m){const D=S.done,s=S.sessions.find(x=>x.id===D.sid);m.append(backBtn());
+  if(!s){m.append(h('p',{textContent:'Ronde niet gevonden.'}));return}
+  if(D.mode==='complete'&&s.status==='Completed'){m.append(h('p',{class:'mut',textContent:'Deze ronde is al afgerond.'}));return}
+  const c=h('div',{class:'card',style:'margin-top:10px'},h('b',{textContent:D.mode==='correct'?'Ronde corrigeren':'Boodschappen vervolledigen'}),
+    h('div',{class:'mut',textContent:'Alles staat standaard op gekocht. Tik op een product voor een uitzondering.'}),
+    h('div',{style:'margin:8px 0'},'Datum van aankoop ',sty(h('input',{type:'date',value:D.date,on:{change:e=>{D.date=e.target.value}}}))));
+  D.lines.forEach((l,i)=>{const open=D.open===i;
+    c.append(h('div',{class:'row',style:'cursor:pointer',on:{click:()=>{D.open=open?null:i;render()}}},h('div',{class:'t'},l.name,h('div',{class:'mut',textContent:'Gepland '+nf(l.qty)+' '+(l.unit||'')})),
+      h('span',{class:'mut',textContent:(l.status==='Purchased'?'✓ ':'')+OUT[l.status]+(l.status==='Purchased'||l.status==='PartiallyPurchased'?' ('+nf(l.actual)+')':'')})));
+    if(open)c.append(h('div',{class:'chips',style:'padding:6px 0'},sel(OUT,l.status,v=>{l.status=v;l.actual=v==='Purchased'?l.qty:v==='PartiallyPurchased'?l.qty/2:0;render()}),
+      (l.status==='Purchased'||l.status==='PartiallyPurchased')?num(l.actual,v=>{l.actual=v;render()}):'',
+      (l.status==='Purchased'||l.status==='PartiallyPurchased')?sel(PTYPE,l.type,v=>{l.type=v}):''))});
+  c.append(h('div',{class:'chips',style:'margin-top:10px'},bt(D.mode==='correct'?'Correctie opslaan':'Boodschappen afronden',completeRound,true)));m.append(c)}
+async function completeRound(){
+  const D=S.done,s=S.sessions.find(x=>x.id===D.sid);if(D.busy||!s)return;
+  if(D.mode==='complete'&&s.status==='Completed'){toast('Deze ronde is al afgerond.');return}
+  let r;try{r=Predict.settle(D.sid,D.lines,D.date,RETAILER)}catch(e){toast(e.message);return}
+  D.busy=true;
+  try{await Promise.all(r.purchases.map(p=>S.db.doc('purchases/'+p.id).set({productId:p.productId,sessionId:p.sessionId,date:p.date,quantity:p.quantity,unit:p.unit,retailer:p.retailer,type:p.type,createdAt:Date.now()})));
+    const keep=new Set(r.purchases.map(p=>p.id));
+    await Promise.all(S.purchases.filter(p=>p.sessionId===D.sid&&!keep.has(p.id)).map(p=>S.db.doc('purchases/'+p.id).delete()));
+    await Promise.all(r.items.filter(x=>S.items.some(i=>i.id===x.itemId)).map(x=>S.db.doc('items/'+x.itemId).update(x.patch)));
+    const lines=D.lines.map(l=>({pid:l.pid,name:l.name,qty:l.qty,unit:l.unit||'',source:l.source,itemId:l.itemId||null,status:l.status,actual:(r.items.find(x=>x.itemId===l.itemId)||{patch:{}}).patch.actualQty??0,type:l.type||'Normal'}));
+    await S.db.doc('sessions/'+D.sid).set({...s,id:undefined,lines,status:'Completed',purchaseDate:D.date,completedAt:s.completedAt||Date.now(),correctedAt:D.mode==='correct'?Date.now():null,updatedAt:Date.now()});
+    toast(D.mode==='correct'?'Correctie opgeslagen, voorspellingen zijn bijgewerkt.':'Ronde afgerond.');S.wb.v='home'}
+  catch(e){fail(e)}finally{D.busy=false}render()}
+function wbHist(m){m.append(backBtn());const c=h('div',{class:'card',style:'margin-top:10px'},h('b',{textContent:'Afgeronde rondes'}),h('div',{class:'mut',textContent:'Tik op een ronde om te corrigeren.'}));
+  const done=S.sessions.filter(s=>s.status==='Completed').sort((a,b)=>(b.purchaseDate||'').localeCompare(a.purchaseDate||''));
+  if(!done.length)c.append(h('div',{class:'mut',textContent:'Nog geen afgeronde rondes.'}));
+  done.forEach(s=>c.append(h('div',{class:'row',style:'cursor:pointer',on:{click:()=>{initDone(s,'correct');S.wb.v='done';render()}}},h('div',{class:'t'},nlDate(s.purchaseDate||s.plannedDate),h('div',{class:'mut',textContent:s.lines.length+' producten'+(s.correctedAt?' · gecorrigeerd':'')})))));m.append(c)}
+
+/* --- Producten, aankopen en koppelingen --- */
+function wbProd(m){const W=S.wb;m.append(bt('‹ Terug',()=>{if(W.pid){W.pid=null}else W.v='home';render()}));
+  const p=S.products.find(x=>x.id===W.pid);
+  if(!p){const c=h('div',{class:'card',style:'margin-top:10px'},h('b',{textContent:'Producten'}));
+    [...S.products].sort((a,b)=>a.name.localeCompare(b.name)).forEach(x=>{const a=Predict.analyse(pPurch(x.id),{});
+      c.append(h('div',{class:'row',style:'cursor:pointer',on:{click:()=>{W.pid=x.id;render()}}},h('div',{class:'t'},x.name,
+        h('div',{class:'mut',textContent:(a.status==='ok'?'Volgende: '+nlDate(a.expectedNext)+' · '+CONF[a.confidence]:'Onvoldoende gegevens')+(x.autoSuggest===false?' · suggesties uit':'')}))))});
+    const nm=sty(h('input',{placeholder:'Nieuw product',style:'flex:1;min-width:0'}));
+    c.append(h('div',{class:'add'},nm,bt('+',()=>{if(nm.value.trim()){W.pid=ensureProduct(nm.value,'');render()}},true)));m.append(c);return}
+  const a=Predict.analyse(pPurch(p.id),{}),c=h('div',{class:'card',style:'margin-top:10px'},h('b',{textContent:p.name}));
+  c.append(h('div',{class:'mut',textContent:a.status==='ok'?'Verbruik ± '+nf(a.rateWeek)+' per week · gebruikelijk '+nf(a.avgQty)+' · laatste aankoop '+nlDate(a.lastDate)+' · verwacht nodig '+nlDate(a.expectedNext)+' · '+CONF[a.confidence]+' (schatting)':'Onvoldoende gegevens voor een voorspelling (minstens 2 normale aankopen nodig).'}));
+  c.append(h('label',{style:'display:flex;gap:8px;margin:8px 0'},h('input',{type:'checkbox',checked:p.autoSuggest!==false,on:{change:e=>upd('products/'+p.id,{autoSuggest:e.target.checked})}}),'Automatische suggesties'));
+  const un=sty(h('input',{placeholder:'Eenheid (bv. fles)',value:p.defaultUnit||'',style:'width:130px',on:{change:e=>upd('products/'+p.id,{defaultUnit:e.target.value.trim()})}}));c.append('Standaardeenheid ',un);m.append(c);
+  let d=ymd(new Date()),q=1,ty='Normal';
+  const ac=h('div',{class:'card'},h('b',{textContent:'Aankoop registreren'}),h('div',{class:'chips'},sty(h('input',{type:'date',value:d,on:{change:e=>{d=e.target.value}}})),num(q,v=>{q=v}),sel(PTYPE,ty,v=>{ty=v}),
+    bt('Opslaan',()=>{if(!(q>0)||!d)return toast('Vul datum en hoeveelheid in.');save('purchases/'+uid(),{productId:p.id,sessionId:'',date:d,quantity:q,unit:p.defaultUnit||'',retailer:RETAILER,type:ty,createdAt:Date.now()});toast('Aankoop geregistreerd.')},true)));
+  [...pPurch(p.id)].sort((x,y)=>y.date.localeCompare(x.date)).forEach(x=>ac.append(h('div',{class:'row'},h('div',{class:'t',textContent:nlDate(x.date)+' · '+nf(x.quantity)+' '+(x.unit||'')+' · '+PTYPE[x.type||'Normal']}),h('button',{class:'x',textContent:'✕',on:{click:()=>del('purchases/'+x.id)}}))));m.append(ac);
+  const mp=mapOf(p.id)||{},f={url:mp.externalProductUrl||'',eid:mp.externalProductId||'',name:mp.externalProductName||'',size:mp.packageSize||1,unit:mp.packageUnit||'',mult:mp.quantityMultiplier||1,status:mp.status||'VerificationRequired'};
+  const inp=(k,ph,w)=>sty(h('input',{placeholder:ph,value:f[k],style:'width:'+(w||'100%')+';margin-top:6px',on:{change:e=>{f[k]=e.target.value.trim()}}}));
+  m.append(h('div',{class:'card'},h('b',{textContent:'Collect & Go-koppeling'}),h('div',{class:'mut',textContent:'Optioneel. De lijst werkt ook zonder koppeling. De product-id wordt nooit automatisch uit de URL afgeleid.'}),
+    inp('url','Product-URL'),inp('eid','Externe product-id (indien bekend)'),inp('name','Naam in de winkel'),
+    h('div',{class:'chips'},inp('size','Verpakking (aantal)','90px'),inp('unit','Eenheid (g, ml, stuk)','130px'),inp('mult','Vermenigvuldiger','110px')),
+    h('div',{class:'chips'},sel({Linked:'Gekoppeld',VerificationRequired:'Te verifiëren',Unlinked:'Niet gekoppeld',Unavailable:'Niet beschikbaar'},f.status,v=>{f.status=v}),
+      bt('Koppeling opslaan',()=>{save('mappings/'+p.id+'|cg',{productId:p.id,retailer:CartIntegration.RETAILER,externalProductId:f.eid,externalProductUrl:f.url,externalProductName:f.name,
+        packageSize:parseFloat(f.size)||1,packageUnit:f.unit,quantityMultiplier:parseFloat(f.mult)||1,status:f.status,lastVerifiedAt:f.status==='Linked'?Date.now():null});toast('Koppeling opgeslagen.')},true))))}
+
 function newListForm(){
   const n=h('input',{placeholder:'Naam van de lijst'});
   const mk=t=>()=>{if(n.value.trim()){const id=uid();save('lists/'+id,{name:n.value.trim(),type:t,at:Date.now()});S.cur=id}};
@@ -323,7 +463,7 @@ async function boot(){
       const{error}=await sb.auth.signInWithPassword({email:e,password:p});if(error)throw error;location.reload()},
       h('button',{class:'x',style:'margin-top:8px',textContent:'Andere sleutel gebruiken',on:{click:()=>{localStorage.removeItem('sbkey');location.reload()}}}));return}
   S.me=session.user.id;S.db=makeDb();
-  ['lists','items','history','dishes','plan','events'].forEach(c=>S.db.collection(c).onSnapshot(snap(c==='history'?'hist':c)));
+  ['lists','items','history','dishes','plan','events','products','sessions','purchases','mappings','feedback'].forEach(c=>S.db.collection(c).onSnapshot(snap(c==='history'?'hist':c)));
   render();setupCmd();setupPush();
 }
 boot();
